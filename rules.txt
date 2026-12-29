@@ -1,0 +1,16 @@
+# adblock-cli domain list (starter common ad & tracker domains)
+ad.doubleclick.net
+ad.toutiao.com
+ads.360.cn
+ads.pubmatic.com
+adservice.google.com
+cpro.baidu.com
+doubleclick.net
+eclick.baidu.com
+gdt.qq.com
+googleadservices.com
+googlesyndication.com
+pagead2.googlesyndication.com
+pgdt.ugdtimg.com
+pixel.advertising.com
+pos.baidu.com
