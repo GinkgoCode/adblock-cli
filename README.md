@@ -5,7 +5,7 @@
 ## 特性
 
 - **零外部依赖**：仅使用 Python 3 标准库，克隆即用，无后台常驻进程。
-- **安全可逆**：仅在 `hosts` 内维护带起止标记（`# >>> adblock-cli start`）的独立区块，首次写入前自动生成 `hosts.adblock.bak` 备份，`disable --yes` 一键干净撤回。
+- **安全可逆**：仅在 `hosts` 内维护带起止标记（`# >>> adblock-cli start`）的独立区块，首次写入前自动生成 `hosts.adblock.bak` 备份，`disable --yes` 撤回规则。Windows 系统文件被占用时，可在下次重启时完成撤回。
 - **远程规则订阅 (`sync`)**：内置 `stevenblack`、`anti-ad` 开源规则预设，也支持自定义 `--url`，自动解析标准 hosts、纯域名列表及 `||domain^` 规则并去重。
 - **白名单保护 (`allow`)**：被加入白名单的域名永不被 `apply` 拦截，更新大规则库也不会误伤。
 - **AI Agent 与脚本友好**：所有子命令支持 `--help` 示例、`--json`、非交互标志、快速且带示例的报错，以及重复执行安全的幂等语义。
@@ -35,15 +35,34 @@ python adblock.py sync --preset anti-ad
 python adblock.py apply --yes --flush-dns
 ```
 
-### 4. 白名单放行与一键撤回
+### 4. 白名单放行
 ```powershell
 # 放行被误伤的域名后重新 apply
 python adblock.py allow --domain example.com
 python adblock.py apply --yes --flush-dns
+```
 
-# 一键彻底撤回本工具写入的所有规则
+### 5. 一条命令关闭拦截
+
+在项目目录中以管理员身份打开 PowerShell，执行一次即可。
+
+```powershell
 python adblock.py disable --yes --flush-dns
 ```
+
+| 返回状态 | 含义和下一步 |
+| :--- | :--- |
+| `disabled` | 已移除本工具写入的规则。可查看 `dns_flushed` 确认 DNS 缓存是否已刷新。 |
+| `unchanged` | 未找到需要撤回的规则，无需重复执行。 |
+| `pending_reboot` | 已安排在下次启动时替换文件，当前规则仍在生效。保存工作后选择 Windows 的「重启」。 |
+
+当 Windows DNS 客户端等进程占用系统 `hosts`，导致可读但无法写入（错误码 32）时，工具会备份现有文件，校验移除托管区块后的副本，再调用 [Windows MoveFileExW](https://learn.microsoft.com/zh-cn/windows/win32/api/winbase/nf-winbase-movefileexw) 安排重启替换。工具不会结束进程或自动重启电脑。备份位置见 `backup_file`。
+
+**等待重启期间请勿编辑 `hosts` 或删除暂存文件。** 重启时将使用执行命令时生成的副本，后续编辑可能被覆盖。此时重复运行 `disable` 会提示仍在等待重启，`apply` 会暂停写入。重启后执行 `python adblock.py status`，确认 `status: disabled` 且 `applied_count: 0`。
+
+- 仅预览可用 `disable --dry-run`。需要在占用时直接报错，可加 `--no-reboot-fallback`。
+- 只有 Windows 系统 `hosts` 支持重启撤回。其他路径、权限不足或无法读取原文件时不会安排替换。
+- 脚本调用可使用 `--json`。请检查 `status` 和 `reboot_required`，登记成功不代表规则已经移除。
 
 ## 子命令一览
 

@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import http.server
+import io
 import json
 import subprocess
 import sys
@@ -11,6 +13,9 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest import mock
+
+import adblock
 
 CLI = Path(__file__).resolve().parent / "adblock.py"
 
@@ -185,6 +190,124 @@ class TestAdblockCLI(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+
+class TestWindowsDisable(unittest.TestCase):
+    """Exercise the real CLI with a temporary hosts file. Never queue a real boot operation."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.hosts = self.root / "hosts"
+        self.before = b"# keep\r\n127.0.0.1 dev.local\r\n"
+        self.after = b"# also keep\n::1 localhost"
+        self.block = (
+            f"{adblock.BLOCK_START}\r\n0.0.0.0 ads.example.org\r\n{adblock.BLOCK_END}\r\n"
+        ).encode()
+        self.original = self.before + b"\r\n" + self.block + self.after
+        self.hosts.write_bytes(self.original)
+        self.registry = mock.MagicMock()
+        self.moves = []
+        self.registry.QueryValueEx.return_value = (self.moves, 7)
+
+        def queue(src, dst):
+            self.moves.extend(["\\??\\" + str(src), "!\\??\\" + str(dst)])
+
+        for patch in [
+            mock.patch.dict(sys.modules, {"winreg": self.registry}),
+            mock.patch.object(adblock, "windows_system_hosts", return_value=True),
+            mock.patch.object(adblock, "replace_on_reboot", side_effect=queue),
+        ]:
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.lock = PermissionError("sharing violation")
+        self.lock.winerror = 32
+
+    def cli(self, cmd, *flags):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            adblock.main([cmd, *flags, "--hosts-file", str(self.hosts), "--json"])
+        return json.loads(out.getvalue())
+
+    def fails(self, *args):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as raised:
+            self.cli(*args)
+        self.assertEqual(raised.exception.code, 1)
+        return err.getvalue()
+
+    def test_locked_then_restart(self):
+        with mock.patch.object(adblock, "open_windows_hosts", side_effect=self.lock) as opened, \
+                mock.patch.object(adblock.subprocess, "run") as flush:
+            data = self.cli("disable", "--yes", "--flush-dns")
+            self.assertEqual(data["status"], "pending_reboot")
+            self.assertTrue(data["reboot_required"])
+            self.assertEqual(data["removed_count"], 0)
+            self.assertEqual(Path(data["backup_file"]).read_bytes(), self.original)
+            self.assertEqual(self.hosts.read_bytes(), self.original)
+            staged = next(self.root.glob("*.new"))
+            self.assertEqual(staged.read_bytes(), self.before + self.after)
+            self.assertEqual(self.cli("disable", "--yes")["status"], "pending_reboot")
+            self.assertIn("Restart", self.fails("apply", "--yes"))
+            opened.assert_called_once()
+            adblock.replace_on_reboot.assert_called_once_with(staged, self.hosts)
+            flush.assert_not_called()
+        status = self.cli("status")
+        self.assertEqual(status["status"], "pending_reboot")
+        self.assertEqual(status["applied_count"], 1)
+        staged.replace(self.hosts)
+        self.moves.clear()
+        status = self.cli("status")
+        self.assertEqual(status["status"], "disabled")
+        self.assertEqual(status["applied_count"], 0)
+        self.assertEqual(self.cli("disable", "--yes")["status"], "unchanged")
+
+    def test_dry_run_opt_out_and_access_denied(self):
+        with mock.patch.object(adblock, "open_windows_hosts", side_effect=self.lock) as opened:
+            self.assertEqual(self.cli("disable", "--dry-run")["status"], "dry_run")
+            opened.assert_not_called()
+            self.fails("disable", "--yes", "--no-reboot-fallback")
+            opened.side_effect = PermissionError("access denied")
+            self.assertIn("Administrator", self.fails("disable", "--yes"))
+        self.assertEqual(list(self.root.iterdir()), [self.hosts])
+        adblock.replace_on_reboot.assert_not_called()
+
+    def test_registration_failure_cleans_staging(self):
+        adblock.replace_on_reboot.side_effect = OSError("queue failed")
+        with mock.patch.object(adblock, "open_windows_hosts", side_effect=self.lock):
+            self.assertIn("queue failed", self.fails("disable", "--yes"))
+        self.assertEqual(self.hosts.read_bytes(), self.original)
+        self.assertFalse(list(self.root.glob("*.new")))
+        self.assertEqual(self.cli("status")["status"], "applied")
+
+    def test_changed_snapshot_and_bad_markers(self):
+        self.hosts.write_bytes(self.original + b"\n# changed")
+        with self.assertRaises(OSError):
+            adblock.stage_disable(self.hosts, self.original, self.before + self.after)
+        self.assertFalse(list(self.root.glob("*.new")))
+        for data in (self.original + self.block, self.original.split(adblock.BLOCK_END.encode())[0]):
+            self.hosts.write_bytes(data)
+            self.assertIn("markers", self.fails("disable", "--yes"))
+            self.assertEqual(self.hosts.read_bytes(), data)
+        adblock.replace_on_reboot.assert_not_called()
+
+    def test_immediate_removal_and_legacy_windows_line_endings(self):
+        self.hosts.write_bytes(self.before + b"\r\n" + self.block.replace(b"\r\n", b"\r\r\n") + self.after)
+        with mock.patch.object(adblock, "open_windows_hosts", side_effect=lambda path: path.open("r+b")):
+            self.assertEqual(self.cli("disable", "--yes")["status"], "disabled")
+        self.assertEqual(self.hosts.read_bytes(), self.before + self.after)
+        adblock.replace_on_reboot.assert_not_called()
+
+    @unittest.skipUnless(sys.platform == "win32", "requires Windows file sharing")
+    def test_native_windows_sharing_violation(self):
+        # A second handle that only permits shared reads reproduces a DNS client lock.
+        with adblock.open_windows_hosts(self.hosts):
+            self.assertEqual(self.cli("disable", "--yes")["status"], "pending_reboot")
+        adblock.replace_on_reboot.assert_called_once()
+        self.moves.clear()
+        self.assertEqual(self.cli("disable", "--yes")["status"], "disabled")
+        self.assertEqual(self.hosts.read_bytes(), self.before + self.after)
 
 
 if __name__ == "__main__":

@@ -146,8 +146,15 @@ def get_effective_rules(rules_file: Path, allowlist_file: Path) -> tuple[list[st
     return rules, allowlist, effective
 
 
+def read_hosts(path: Path) -> bytes:
+    try:
+        return path.read_bytes()
+    except FileNotFoundError:
+        return b""
+
+
 def parse_managed_block(hosts_text: str) -> tuple[str, list[str], bool]:
-    lines = hosts_text.splitlines()
+    lines = hosts_text.splitlines(keepends=True)
     start_idx = end_idx = None
     for i, line in enumerate(lines):
         if line.strip() == BLOCK_START and start_idx is None:
@@ -164,15 +171,16 @@ def parse_managed_block(hosts_text: str) -> tuple[str, list[str], bool]:
         if len(parts) >= 2 and parts[0] in {"0.0.0.0", "127.0.0.1"}:
             applied.append(parts[1].lower())
 
-    before = lines[:start_idx]
-    after = lines[end_idx + 1 :]
-    while before and before[-1] == "":
-        before.pop()
-    while after and after[0] == "":
-        after.pop(0)
-    sep = "\r\n" if "\r\n" in hosts_text else "\n"
-    cleaned_lines = before + ([""] if before and after else []) + after
-    cleaned = sep.join(cleaned_lines) + (sep if cleaned_lines else "")
+    # Drop the separator inserted by build_hosts_with_block without rewriting
+    # unrelated entries, their line endings, or a final line without a newline.
+    # Older Windows releases translated CRLF twice, producing CR CR LF.
+    if lines[end_idx].endswith("\r") and lines[end_idx + 1 : end_idx + 2] == ["\r\n"]:
+        end_idx += 1
+    if start_idx and lines[start_idx - 1] in ("\r\n", "\n"):
+        start_idx -= 1
+        if start_idx and lines[start_idx - 1] == "\r":
+            start_idx -= 1
+    cleaned = "".join(lines[:start_idx] + lines[end_idx + 1 :])
     return cleaned, sorted(set(applied)), True
 
 
@@ -192,7 +200,7 @@ def write_hosts_safely(hosts_file: Path, content: str, cmd_hint: str) -> Path | 
         if hosts_file.exists() and not backup_path.exists():
             shutil.copy2(hosts_file, backup_path)
         hosts_file.parent.mkdir(parents=True, exist_ok=True)
-        hosts_file.write_text(content, encoding="utf-8")
+        hosts_file.write_bytes(content.encode("utf-8", errors="surrogateescape"))
         return backup_path if backup_path.exists() else None
     except PermissionError:
         fail(
@@ -200,6 +208,126 @@ def write_hosts_safely(hosts_file: Path, content: str, cmd_hint: str) -> Path | 
             [f"python {Path(__file__).resolve()} {cmd_hint}"],
             code=1,
         )
+
+
+def windows_system_hosts(path: Path) -> bool:
+    # Never register a reboot operation for a custom --hosts-file.
+    return os.name == "nt" and path == DEFAULT_HOSTS_FILE and not path.is_symlink()
+
+
+def pending_disable(path: Path) -> bool:
+    """Check the actual boot queue. A leftover staging file alone proves nothing."""
+    if not windows_system_hosts(path):
+        return False
+    import winreg
+
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager") as key:
+            entries, _ = winreg.QueryValueEx(key, "PendingFileRenameOperations")
+    except FileNotFoundError:
+        return False
+    target = ("\\??\\" + str(path)).casefold()
+    for src, dst in zip(entries, entries[1:]):
+        if dst.lstrip("!").casefold() == target and src.casefold().startswith(target + ".adblock-"):
+            return True
+    return False
+
+
+def open_windows_hosts(path: Path):
+    """Open without truncating. The CRT can map both sharing violations and access denied to EACCES."""
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes as w
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    create = kernel.CreateFileW
+    create.argtypes = [w.LPCWSTR, w.DWORD, w.DWORD, w.LPVOID, w.DWORD, w.DWORD, w.HANDLE]
+    create.restype = w.HANDLE
+    # GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, OPEN_EXISTING
+    handle = create(str(path), 0xC0000000, 1, None, 3, 0, None)
+    if handle == w.HANDLE(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        fd = msvcrt.open_osfhandle(handle, os.O_RDWR | os.O_BINARY)
+    except OSError:
+        kernel.CloseHandle(w.HANDLE(handle))
+        raise
+    return os.fdopen(fd, "r+b")
+
+
+def replace_on_reboot(source: Path, target: Path) -> None:
+    import ctypes
+
+    move = ctypes.WinDLL("kernel32", use_last_error=True).MoveFileExW
+    move.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint32]
+    move.restype = ctypes.c_int
+    # MOVEFILE_REPLACE_EXISTING | MOVEFILE_DELAY_UNTIL_REBOOT
+    if not move(str(source), str(target), 0x1 | 0x4):
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
+def stage_disable(path: Path, original: bytes, cleaned: bytes) -> Path:
+    """Keep a fresh backup and stage a verified snapshot next to the system hosts file."""
+    import uuid
+
+    stem = path.name + ".adblock-" + uuid.uuid4().hex
+    backup = path.with_name(stem + ".bak")
+    staged = path.with_name(stem + ".new")
+    with backup.open("xb") as out:
+        out.write(original)
+    if backup.read_bytes() != original:
+        raise OSError("Could not verify hosts backup")
+    out = staged.open("xb")
+    try:
+        with out:
+            out.write(cleaned)
+            out.flush()
+            os.fsync(out.fileno())
+        if staged.read_bytes() != cleaned or path.read_bytes() != original:
+            raise OSError("Staged copy failed verification or hosts changed; retry disable")
+        replace_on_reboot(staged, path)
+    except OSError:
+        staged.unlink()
+        raise
+    return backup
+
+
+def disable_windows(path: Path, original: bytes, cleaned: bytes, allow_reboot: bool) -> tuple[Path, bool]:
+    try:
+        stream = open_windows_hosts(path)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) != 32:
+            raise
+        if not allow_reboot:
+            fail("Hosts is in use. Omit --no-reboot-fallback to schedule removal at restart.", code=1)
+        return stage_disable(path, original, cleaned), True
+
+    with stream:
+        if stream.read() != original:
+            raise OSError("Hosts changed; retry disable")
+        backup = path.with_name(path.name + ".adblock.bak")
+        if not backup.exists():
+            with backup.open("xb") as out:
+                out.write(original)
+        stream.seek(0)
+        stream.write(cleaned)
+        stream.truncate()
+    return backup, False
+
+
+def report_pending(args: argparse.Namespace, count: int, backup: Path | None = None) -> None:
+    data = {
+        "status": "pending_reboot",
+        "reboot_required": True,
+        "removed_count": 0,
+        "applied_count": count,
+        "hosts_file": str(args.hosts_file),
+        "dns_flushed": False,
+        "next_step": "Restart Windows, then run 'python adblock.py status'. Do not edit hosts before restarting.",
+    }
+    if backup:
+        data["backup_file"] = str(backup)
+    emit(data, args.json)
 
 
 def collect_input_domains(args: argparse.Namespace, cmd: str) -> list[str]:
@@ -225,11 +353,13 @@ def collect_input_domains(args: argparse.Namespace, cmd: str) -> list[str]:
 
 def cmd_status(args: argparse.Namespace) -> None:
     rules, allowlist, effective = get_effective_rules(args.rules_file, args.allowlist_file)
-    hosts_text = args.hosts_file.read_text(encoding="utf-8") if args.hosts_file.exists() else ""
+    hosts_text = read_hosts(args.hosts_file).decode("utf-8", errors="surrogateescape")
     _, applied, has_block = parse_managed_block(hosts_text)
+    pending = pending_disable(args.hosts_file)
     emit(
         {
-            "status": "applied" if has_block else "disabled",
+            "status": "pending_reboot" if pending else ("applied" if has_block else "disabled"),
+            "reboot_required": pending,
             "applied": has_block,
             "in_sync": has_block and (applied == effective),
             "rules_count": len(rules),
@@ -461,12 +591,14 @@ def cmd_apply(args: argparse.Namespace) -> None:
             ],
         )
     rules, allowlist, effective = get_effective_rules(args.rules_file, args.allowlist_file)
+    if not args.dry_run and pending_disable(args.hosts_file):
+        fail("Disable is pending. Restart Windows before running apply.", code=1)
     if not effective:
         fail(
             f"No effective domains to block (rules={len(rules)}, allowlist={len(allowlist)}).",
             ["python adblock.py add --domain doubleclick.net"],
         )
-    hosts_text = args.hosts_file.read_text(encoding="utf-8") if args.hosts_file.exists() else ""
+    hosts_text = read_hosts(args.hosts_file).decode("utf-8", errors="surrogateescape")
     cleaned, applied, has_block = parse_managed_block(hosts_text)
     if has_block and applied == effective:
         emit(
@@ -496,7 +628,7 @@ def cmd_apply(args: argparse.Namespace) -> None:
     backup = write_hosts_safely(args.hosts_file, new_text, "apply --yes --flush-dns")
     dns_flushed = False
     if args.flush_dns and os.name == "nt":
-        res = subprocess.run(["ipconfig", "/flushdns"], capture_output=True, text=True)
+        res = subprocess.run(["ipconfig", "/flushdns"], capture_output=True)
         dns_flushed = res.returncode == 0
     emit(
         {
@@ -520,12 +652,20 @@ def cmd_disable(args: argparse.Namespace) -> None:
                 "python adblock.py disable --yes --flush-dns",
             ],
         )
-    hosts_text = args.hosts_file.read_text(encoding="utf-8") if args.hosts_file.exists() else ""
+    original = read_hosts(args.hosts_file)
+    hosts_text = original.decode("utf-8", errors="surrogateescape")
     cleaned, applied, has_block = parse_managed_block(hosts_text)
+    markers = [line.strip() for line in hosts_text.splitlines() if line.strip() in (BLOCK_START, BLOCK_END)]
+    if markers and markers != [BLOCK_START, BLOCK_END]:
+        fail("Incomplete or duplicate adblock-cli markers. Check hosts before disabling.", code=1)
+    if not args.dry_run and pending_disable(args.hosts_file):
+        report_pending(args, len(applied))
+        return
     if not has_block:
         emit(
             {
                 "status": "unchanged",
+                "reboot_required": False,
                 "removed_count": 0,
                 "hosts_file": str(args.hosts_file),
             },
@@ -543,14 +683,23 @@ def cmd_disable(args: argparse.Namespace) -> None:
         )
         return
 
-    backup = write_hosts_safely(args.hosts_file, cleaned, "disable --yes --flush-dns")
+    if windows_system_hosts(args.hosts_file):
+        backup, pending = disable_windows(
+            args.hosts_file, original, cleaned.encode("utf-8", errors="surrogateescape"), not args.no_reboot_fallback
+        )
+        if pending:
+            report_pending(args, len(applied), backup)
+            return
+    else:
+        backup = write_hosts_safely(args.hosts_file, cleaned, "disable --yes --flush-dns")
     dns_flushed = False
     if args.flush_dns and os.name == "nt":
-        res = subprocess.run(["ipconfig", "/flushdns"], capture_output=True, text=True)
+        res = subprocess.run(["ipconfig", "/flushdns"], capture_output=True)
         dns_flushed = res.returncode == 0
     emit(
         {
             "status": "disabled",
+            "reboot_required": False,
             "removed_count": len(applied),
             "hosts_file": str(args.hosts_file),
             "backup_file": str(backup) if backup else "(none)",
@@ -726,6 +875,11 @@ def build_parser() -> ActionableParser:
     p_disable.add_argument("--dry-run", action="store_true", help="Preview removal without writing")
     p_disable.add_argument("--yes", "--force", dest="yes", action="store_true", help="Write changes without prompting")
     p_disable.add_argument("--flush-dns", action="store_true", help="Run ipconfig /flushdns after writing (Windows)")
+    p_disable.add_argument(
+        "--no-reboot-fallback",
+        action="store_true",
+        help="Fail if Windows locks the system hosts file. By default disable schedules removal at next restart.",
+    )
     p_disable.set_defaults(func=cmd_disable)
 
     return parser
@@ -734,7 +888,14 @@ def build_parser() -> ActionableParser:
 def main(argv: list[str] | None = None) -> None:
     parser = build_parser()
     args = parser.parse_args(argv)
-    args.func(args)
+    try:
+        args.func(args)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 32:
+            fail(f"{exc}. File is in use. No reboot operation was scheduled.", code=1)
+        if isinstance(exc, PermissionError):
+            fail(f"{exc}. Run PowerShell as Administrator on Windows or use sudo on Linux/macOS.", code=1)
+        fail(str(exc), code=1)
 
 
 if __name__ == "__main__":
